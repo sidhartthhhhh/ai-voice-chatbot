@@ -1,105 +1,119 @@
 import streamlit as st
-from streamlit_webrtc import webrtc_streamer, AudioProcessorBase, ClientSettings
+from streamlit_webrtc import webrtc_streamer, WebRtcMode
 import av
-import numpy as np
-import soundfile as sf
-import io
-import os
-import tempfile
-import openai
 import whisper
-from gtts import gTTS
-import uuid
+import torch
+from io import BytesIO
+import tempfile
+import os
 
-# Set page config
-st.set_page_config(page_title="AI Voice Chatbot", layout="centered")
-st.title("🎤 AI Voice Chatbot")
+from chatbot import get_bot_response
+from modules.memory import get_memory
+from TTS.api import TTS
 
-# Initialize Whisper model
-@st.cache_resource
-def load_whisper_model():
-    return whisper.load_model("base")
+# --- Initialization ---
+st.set_page_config(page_title="Voice Chatbot", layout="centered")
+st.title("🎙️ Voice Chatbot with Whisper, DialoGPT, and TTS")
 
-model = load_whisper_model()
+# Global state
+if "recording" not in st.session_state:
+    st.session_state.recording = False
+if "audio_bytes" not in st.session_state:
+    st.session_state.audio_bytes = None
+if "user_input" not in st.session_state:
+    st.session_state.user_input = ""
+if "bot_response" not in st.session_state:
+    st.session_state.bot_response = ""
+if "chat_history" not in st.session_state:
+    st.session_state.chat_history = None
+if "memory" not in st.session_state:
+    st.session_state.memory = get_memory()
 
-def transcribe_audio(audio_path):
-    try:
-        result = model.transcribe(audio_path)
-        return result["text"]
-    except Exception as e:
-        st.error(f"Error during transcription: {e}")
-        return ""
+# Whisper model
+whisper_model = whisper.load_model("base")
 
-def generate_tts_audio(text):
-    try:
-        tts = gTTS(text)
-        temp_audio_path = os.path.join(tempfile.gettempdir(), f"tts_{uuid.uuid4()}.mp3")
-        tts.save(temp_audio_path)
-        return temp_audio_path
-    except Exception as e:
-        st.error(f"TTS generation failed: {e}")
-        return None
+# TTS
+tts = TTS(model_name="tts_models/en/ljspeech/tacotron2-DDC", progress_bar=False, gpu=torch.cuda.is_available())
 
-class AudioProcessor(AudioProcessorBase):
-    def __init__(self):
-        self.audio_buffer = []
-        self.sample_rate = None
-
+# Audio Processor
+class AudioProcessor:
     def recv(self, frame: av.AudioFrame) -> av.AudioFrame:
         audio = frame.to_ndarray().flatten()
-        self.audio_buffer.extend(audio)
-        self.sample_rate = frame.sample_rate
+        st.session_state.audio_bytes = audio.tobytes()
         return frame
 
-    def get_audio_bytes(self):
-        data = np.array(self.audio_buffer).astype(np.float32)
-        with io.BytesIO() as buffer:
-            sf.write(buffer, data, samplerate=self.sample_rate, format="WAV")
-            return buffer.getvalue()
+# UI layout
+col1, col2, col3 = st.columns([1, 1, 1])
+with col1:
+    if st.button("🔴 Record"):
+        st.session_state.recording = True
+with col2:
+    if st.button("✅ Submit"):
+        st.session_state.recording = False
+with col3:
+    if st.button("🔄 Reset"):
+        st.session_state.audio_bytes = None
+        st.session_state.user_input = ""
+        st.session_state.bot_response = ""
+        st.session_state.chat_history = None
+        st.session_state.memory = get_memory()
+        st.success("Conversation reset!")
 
-# Session state variables
-if "audio_data" not in st.session_state:
-    st.session_state.audio_data = None
-if "reset" not in st.session_state:
-    st.session_state.reset = False
-if "user_text" not in st.session_state:
-    st.session_state.user_text = ""
-
-# UI Controls
-ctx = webrtc_streamer(
-    key="send_audio",
-    mode="SENDONLY",
-    in_audio_enabled=True,
-    client_settings=ClientSettings(media_stream_constraints={"audio": True, "video": False}),
-    audio_processor_factory=AudioProcessor,
+# Audio recording UI
+if st.session_state.recording:
+    webrtc_ctx = webrtc_streamer(
+    key="audio",
+    mode=WebRtcMode.SENDONLY,
+    audio_receiver_size=1024,
+    client_settings=ClientSettings(
+        media_stream_constraints={"audio": True, "video": False},
+        rtc_configuration={"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]},
+    ),
 )
 
-if ctx.audio_processor:
-    if st.button("✅ Submit Voice"):
-        with st.spinner("💾 Saving audio..."):
-            audio_bytes = ctx.audio_processor.get_audio_bytes()
-            temp_audio_path = os.path.join(tempfile.gettempdir(), f"recording_{uuid.uuid4()}.wav")
-            with open(temp_audio_path, "wb") as f:
-                f.write(audio_bytes)
-            st.session_state.audio_data = temp_audio_path
+    st.warning("Recording... Click Submit when done.")
 
-        with st.spinner("🔤 Transcribing audio..."):
-            st.session_state.user_text = transcribe_audio(temp_audio_path)
+# Once audio is recorded and Submit is clicked
+if st.session_state.audio_bytes and not st.session_state.recording:
+    st.subheader("🔊 Processing Audio...")
+    with st.spinner("Transcribing..."):
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as tmp:
+            tmp.write(st.session_state.audio_bytes)
+            tmp_path = tmp.name
 
-        if st.session_state.user_text:
-            st.success("🗣️ You said:")
-            st.write(st.session_state.user_text)
+        # Transcribe with Whisper
+        try:
+            result = whisper_model.transcribe(tmp_path)
+            st.session_state.user_input = result["text"]
+            os.remove(tmp_path)
+        except Exception as e:
+            st.error(f"Transcription failed: {e}")
+            st.stop()
 
-            with st.spinner("🧠 Generating response..."):
-                response_text = f"You said: {st.session_state.user_text}"
-                tts_audio_path = generate_tts_audio(response_text)
-                if tts_audio_path:
-                    st.audio(tts_audio_path)
-        else:
-            st.warning("⚠️ Could not understand audio. Please try again.")
+    st.success(f"You said: **{st.session_state.user_input}**")
 
-    if st.button("🔄 Reset"):
-        st.session_state.audio_data = None
-        st.session_state.user_text = ""
-        st.session_state.reset = True
-        st.experimental_rerun()
+    # Get bot response
+    with st.spinner("Generating response..."):
+        bot_response, updated_history = get_bot_response(
+            st.session_state.chat_history,
+            st.session_state.user_input
+        )
+        st.session_state.chat_history = updated_history
+        st.session_state.bot_response = bot_response
+
+        # Store in memory
+        memory = st.session_state.memory
+        memory.chat_memory.add_user_message(st.session_state.user_input)
+        memory.chat_memory.add_ai_message(bot_response)
+
+    st.markdown(f"🤖 Bot says: **{bot_response}**")
+
+    # Speak response
+    with st.spinner("Speaking..."):
+        try:
+            tts_audio = tts.tts(bot_response)
+            tts_file = BytesIO()
+            tts.save_wav(tts_audio, tts_file)
+            st.audio(tts_file.getvalue(), format="audio/wav")
+        except Exception as e:
+            st.error(f"TTS failed: {e}")
